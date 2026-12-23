@@ -110,13 +110,6 @@ export function configureVidaaEnvironment() {
       );
     }
 
-    if (typeof window.Hisense_AddInsecureDomain === 'function') {
-      try {
-        window.Hisense_AddInsecureDomain('*');
-      } catch {
-        // Ignore
-      }
-    }
   } catch (e) {
     console.warn('[VIDAA] Erreur de configuration environnement:', e);
   }
