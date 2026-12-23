@@ -1,4 +1,5 @@
 import fs from 'fs';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -44,9 +45,6 @@ function buildClientBootstrapScript(nonceAttr) {
   window.__YOUTUBE_PLATFORM__ = "vidaa";
   document.documentElement.classList.add("vidaa-tv");
 
-  if (typeof window.Hisense_AddInsecureDomain === "function") {
-    try { window.Hisense_AddInsecureDomain("*"); } catch (e) {}
-  }
 
   var smartTvUA = ${JSON.stringify(SMART_TV_USER_AGENT)};
   try {
@@ -269,7 +267,7 @@ function tryServeStaticFile(pathname, res) {
 
   for (const baseDir of candidateDirs) {
     const resolved = path.resolve(baseDir, '.' + cleanPath);
-    if (!resolved.startsWith(baseDir)) continue;
+    if (!resolved.startsWith(baseDir + path.sep)) continue;
     if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
       const ext = path.extname(resolved).toLowerCase();
       const mime = STATIC_MIME_TYPES[ext] || 'application/octet-stream';
@@ -345,7 +343,7 @@ const CORS_BYPASS_HOST_SUFFIXES = [
 ];
 
 export function isAllowedCorsBypassUrl(url) {
-  if (url.protocol !== 'https:' && url.protocol !== 'http:') return false;
+  if (url.protocol !== 'https:' || url.username || url.password || (url.port && url.port !== '443')) return false;
   const host = url.hostname.toLowerCase();
   return (
     CORS_BYPASS_HOSTS.has(host) || CORS_BYPASS_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))
@@ -397,7 +395,9 @@ function resolveUpstreamUrl(reqUrl) {
   }
 
   // 4. Toutes les autres routes YouTube (/youtubei/*, /s/*, /api/*, etc.)
-  const targetUrl = new URL(pathname + parsed.search, YT_ORIGIN);
+  const targetUrl = new URL(YT_ORIGIN);
+  targetUrl.pathname = pathname;
+  targetUrl.search = parsed.search;
   if (pathname.startsWith('/s/')) {
     targetUrl.searchParams.delete('_cb');
   }
@@ -407,8 +407,56 @@ function resolveUpstreamUrl(reqUrl) {
 /**
  * Handler principal compatible Vercel Serverless Function et serveur HTTP Node.js
  */
+
+const ACCESS_COOKIE = '__Host-VidaaAccess';
+function digest(value) { return createHash('sha256').update(value).digest('hex'); }
+function equal(a, b) { return timingSafeEqual(Buffer.from(digest(a)), Buffer.from(digest(b))); }
+async function authorizeProxy(req, res) {
+  const secret = process.env.VIDAA_ACCESS_CODE;
+  if (!secret) { res.statusCode = 503; res.end('Access not configured'); return false; }
+  const cookie = (req.headers.cookie || '').split(';').map(x => x.trim()).find(x => x.startsWith(ACCESS_COOKIE + '='));
+  const session = digest('vidaa-session-v1:' + secret);
+  const hasAccess = cookie && equal(cookie.slice(ACCESS_COOKIE.length + 1), session);
+  const pathname = new URL(req.url || '/', 'https://local.invalid').pathname;
+  if (pathname === '/unlock' && req.method === 'POST') {
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of req) {
+      size += Buffer.byteLength(chunk);
+      if (size > 2048) { res.statusCode = 413; res.end(); return false; }
+      chunks.push(Buffer.from(chunk));
+    }
+    const input = new URLSearchParams(Buffer.concat(chunks).toString()).get('code') || '';
+    if (equal(input, secret)) {
+      res.setHeader('Set-Cookie', ACCESS_COOKIE + '=' + session + '; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=2592000');
+      res.setHeader('Location', '/vidaa.html');
+      res.statusCode = 303;
+      res.setHeader('Cache-Control', 'no-store');
+      res.end();
+      return false;
+    }
+  }
+  if (pathname === '/unlock' || (!hasAccess && (pathname === '/' || pathname === '/tv' || pathname === '/vidaa.html'))) {
+    res.statusCode = 200;
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
+    res.end('<!doctype html><html lang="pl"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Vidaa YTB</title><style>body{background:#151515;color:white;font:28px Arial;padding:8vw}input,button{font-size:28px;padding:14px;max-width:90%}</style><h1>Vidaa YTB</h1><p>Wpisz kod dostępu do prywatnego serwera.</p><form method="post" action="/unlock"><input name="code" type="password" required autofocus autocomplete="off" aria-label="Kod dostępu"><button>Otwórz</button></form></html>');
+    return false;
+  }
+  if (!hasAccess) { res.statusCode = 401; res.setHeader('Cache-Control', 'no-store'); res.end('Access required'); return false; }
+  return true;
+}
+
 export default async function handleProxyRequest(req, res) {
-  const reqOrigin = req.headers.origin || '*';
+  const ownOrigin = 'https://' + req.headers.host;
+  const reqOrigin = req.headers.origin || ownOrigin;
+  if (reqOrigin !== ownOrigin) {
+    res.statusCode = 403;
+    res.end('Cross-origin request rejected');
+    return;
+  }
+  if (!(await authorizeProxy(req, res))) return;
   if (process.env.APP_VERSION) {
     res.setHeader('X-Vidaa-Ytb-Version', process.env.APP_VERSION);
   }
@@ -501,11 +549,13 @@ export default async function handleProxyRequest(req, res) {
     upstreamHeaders.set('x-origin', YT_ORIGIN);
   }
 
-  if (req.headers.cookie) {
-    const translatedCookie = req.headers.cookie
+  if (targetUrl.origin === YT_ORIGIN && req.headers.cookie) {
+    const translatedCookie = req.headers.cookie.split(';').filter(part => !part.trim().startsWith('__Host-VidaaAccess=')).join(';')
       .replace(/__LocalSecure-/g, '__Secure-')
       .replace(/__LocalHost-/g, '__Host-');
-    upstreamHeaders.set('Cookie', translatedCookie);
+    if (translatedCookie) upstreamHeaders.set('Cookie', translatedCookie);
+  } else {
+    upstreamHeaders.delete('authorization');
   }
 
   try {
@@ -519,8 +569,6 @@ export default async function handleProxyRequest(req, res) {
     ) {
       try {
         const json = JSON.parse(body.toString('utf8'));
-        json.contentCheckOk = true;
-        json.racyCheckOk = true;
         if (json.playbackContext && json.playbackContext.contentPlaybackContext) {
           json.playbackContext.contentPlaybackContext.referer = YT_TV_URL;
           delete json.playbackContext.contentPlaybackContext.isLivingRoomDeeplink;
@@ -535,12 +583,26 @@ export default async function handleProxyRequest(req, res) {
     }
 
     const isCorsBypass = pathname.startsWith('/cors-bypass/');
-    const upstreamRes = await fetch(targetUrl.toString(), {
-      method: req.method,
-      headers: upstreamHeaders,
-      body,
-      redirect: isCorsBypass ? 'follow' : 'manual'
+    let upstreamRes = await fetch(targetUrl.toString(), {
+      method: req.method, headers: upstreamHeaders, body, redirect: 'manual'
     });
+    if (isCorsBypass) {
+      let redirects = 0;
+      let current = targetUrl;
+      while ([301,302,303,307,308].includes(upstreamRes.status) && upstreamRes.headers.get('location')) {
+        const next = new URL(upstreamRes.headers.get('location'), current);
+        if (++redirects > 5 || !isAllowedCorsBypassUrl(next)) {
+          await upstreamRes.body?.cancel();
+          res.statusCode = 403;
+          res.end('Redirect target not allowed');
+          return;
+        }
+        await upstreamRes.body?.cancel();
+        current = next;
+        const method = [301,302,303].includes(upstreamRes.status) && req.method === 'POST' ? 'GET' : req.method;
+        upstreamRes = await fetch(next, {method, headers: upstreamHeaders, body: method === 'GET' || method === 'HEAD' ? undefined : body, redirect: 'manual'});
+      }
+    }
 
     // Une redirection suivie ne doit pas sortir de la liste des hôtes autorisés
     if (isCorsBypass && upstreamRes.url && !isAllowedCorsBypassUrl(new URL(upstreamRes.url))) {
