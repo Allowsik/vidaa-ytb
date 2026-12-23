@@ -86,11 +86,6 @@
               "width=1920, height=1080, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"
             );
           }
-          if (typeof window.Hisense_AddInsecureDomain === "function") {
-            try {
-              window.Hisense_AddInsecureDomain("*");
-            } catch (e) {}
-          }
         }
 
         if ("serviceWorker" in navigator && window.location.protocol.indexOf("http") === 0) {
