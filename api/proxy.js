@@ -418,6 +418,13 @@ async function authorizeProxy(req, res) {
   const session = digest('vidaa-session-v1:' + secret);
   const hasAccess = cookie && equal(cookie.slice(ACCESS_COOKIE.length + 1), session);
   const pathname = new URL(req.url || '/', 'https://local.invalid').pathname;
+  if (pathname === '/unlock' && req.method === 'GET' && hasAccess) {
+    res.statusCode = 303;
+    res.setHeader('Location', '/vidaa.html');
+    res.setHeader('Cache-Control', 'no-store');
+    res.end();
+    return false;
+  }
   if (pathname === '/unlock' && req.method === 'POST') {
     const chunks = [];
     let size = 0;
